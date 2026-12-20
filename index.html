@@ -239,6 +239,7 @@ const PEOPLE_ALL = ['Tim','Wendy'];
 
 function uid(){ return Date.now().toString(36) + Math.random().toString(36).slice(2,8); }
 function money(n){ const v = Number(n)||0; return (v<0?'-£':'£') + Math.abs(v).toFixed(2); }
+function formatRate(r){ return Number(r).toFixed(4); }
 function todayStr(){ return new Date().toISOString().slice(0,10); }
 function round2(n){ return Math.round((n+Number.EPSILON)*100)/100; }
 function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
@@ -262,6 +263,10 @@ let state = {
   renameValue: '',
   editingCategory: null,
   editCategoryValue: '',
+  confirmBulkRate: null,
+  bulkReapplyFromDate: '',
+  editingRateCurrency: null,
+  editRateValue: '',
 };
 if(state.currentPerson) state.screen = 'projectList';
 
@@ -500,11 +505,73 @@ async function fetchRate(){
     }
   }catch(err){ /* silent fail — user can enter the rate manually */ }
 }
+function getFixedRate(project, currency){
+  return project && project.fixedRates ? project.fixedRates[currency] : null;
+}
 function setCurrency(cur){
   state.form.currency = cur;
-  state.form.rate = '';
+  const project = currentProject();
+  const fixed = getFixedRate(project, cur);
+  state.form.rate = fixed ? String(fixed) : '';
   render();
-  if(cur!=='GBP') fetchRate();
+  if(cur!=='GBP' && !fixed) fetchRate();
+}
+async function saveFixedRate(currency, rate){
+  const project = currentProject();
+  const r = parseFloat(rate);
+  if(!r || r<=0) return;
+  try{ await updateDoc(doc(db,'projects',project.id), {[`fixedRates.${currency}`]: r}); }
+  catch(err){ console.error(err); }
+}
+async function clearFixedRate(currency){
+  const project = currentProject();
+  try{ await updateDoc(doc(db,'projects',project.id), {[`fixedRates.${currency}`]: null}); }
+  catch(err){ console.error(err); }
+}
+function startEditRate(currency, current){
+  state.editingRateCurrency = currency;
+  state.editRateValue = current || '';
+  state.errors = {};
+  render();
+}
+function cancelEditRate(){
+  state.editingRateCurrency = null;
+  state.editRateValue = '';
+  state.errors = {};
+  render();
+}
+async function submitEditRate(currency){
+  const val = parseFloat(state.editRateValue);
+  if(!val || val<=0){ state.errors = {fixedRate:'Enter a rate greater than zero.'}; render(); return; }
+  await saveFixedRate(currency, val);
+  cancelEditRate();
+}
+async function saveFixedRateFromForm(){
+  await saveFixedRate(state.form.currency, state.form.rate);
+  render();
+}
+function askBulkReapply(currency){ state.confirmBulkRate = currency; state.bulkReapplyFromDate = ''; render(); }
+function cancelBulkReapply(){ state.confirmBulkRate = null; state.bulkReapplyFromDate = ''; render(); }
+async function confirmBulkReapply(){
+  const project = currentProject();
+  const currency = state.confirmBulkRate;
+  const rate = getFixedRate(project, currency);
+  if(!rate){ state.confirmBulkRate = null; render(); return; }
+  const fromDate = state.bulkReapplyFromDate;
+  const affected = state.entries.filter(e=>e.type==='spend' && e.currency===currency && (!fromDate || e.date>=fromDate));
+  try{
+    await Promise.all(affected.map(e=>{
+      const newAmount = round2(e.foreignAmount*rate);
+      const scale = e.amount ? newAmount/e.amount : 1;
+      let newCats = e.categories.map(c=>({name:c.name, amount: round2(c.amount*scale)}));
+      const sum = round2(newCats.reduce((s,c)=>s+c.amount,0));
+      const diff = round2(newAmount-sum);
+      if(Math.abs(diff)>0 && newCats.length){ newCats = newCats.map((c,i)=> i===newCats.length-1 ? {...c, amount: round2(c.amount+diff)} : c); }
+      return updateDoc(doc(db,'projects',project.id,'entries',e.id), {rate, amount:newAmount, categories:newCats});
+    }));
+  }catch(err){ console.error(err); }
+  state.confirmBulkRate = null;
+  render();
 }
 
 async function submitSpend(){
@@ -526,7 +593,7 @@ async function submitSpend(){
     paidBy: f.paidBy,
     currency: f.currency,
     foreignAmount: f.currency==='GBP' ? null : round2(parseFloat(f.foreignAmount)),
-    rate: f.currency==='GBP' ? null : round2(parseFloat(f.rate)),
+    rate: f.currency==='GBP' ? null : parseFloat(f.rate),
     amount,
     categories: cats,
     notes: f.notes||'',
@@ -903,7 +970,7 @@ function renderProjectScreen(){
     return `<div class="content"><div class="empty"><h3>Loading…</h3></div></div>`;
   }
   const tabs = [
-    ['entry','Log'],['summary','Summary'],['categories','Categories'],['export','Export']
+    ['entry','Log'],['summary','Summary'],['categories','Categories'],['currency','Currency'],['export','Export']
   ];
   return `
     <div class="topbar">
@@ -920,12 +987,14 @@ function renderProjectScreen(){
       ${state.tab==='entry' ? renderEntryTab(project) : ''}
       ${state.tab==='summary' ? renderSummaryTab(project) : ''}
       ${state.tab==='categories' ? renderCategoriesTab(project) : ''}
+      ${state.tab==='currency' ? renderCurrencyTab(project) : ''}
       ${state.tab==='export' ? renderExportTab(project) : ''}
     </div>
     <div class="nav">
       ${tabs.map(([id,label])=>`<div class="nav-item ${state.tab===id?'active':''}" onclick="setTab('${id}')">${label}</div>`).join('')}
     </div>
     ${renderDeleteConfirm()}
+    ${renderBulkReapplyConfirm(project)}
   `;
 }
 
@@ -991,7 +1060,11 @@ function renderSpendForm(project, f){
       </div>
       ${state.errors.foreignAmount?`<div class="error-box">${state.errors.foreignAmount}</div>`:''}
       ${state.errors.rate?`<div class="error-box">${state.errors.rate}</div>`:''}
-      <div class="hint">Rate is looked up automatically for the date above — tap "look up" to retry, or check it against your card/receipt and adjust if needed.${computed>0?' Converts to <strong class="mono">'+money(computed)+'</strong>.':''}</div>
+      ${getFixedRate(project, f.currency) ? `
+        <div class="hint">Using your fixed rate for ${f.currency} (set in the Currency tab).${computed>0?' Converts to <strong class="mono">'+money(computed)+'</strong>.':''}</div>
+      ` : `
+        <div class="hint">Rate is looked up automatically for the date above — tap "look up" to retry, or check it against your card/receipt and adjust if needed.${computed>0?' Converts to <strong class="mono">'+money(computed)+'</strong>.':''} ${parseFloat(f.rate)>0?'<span class="link-btn" onclick="saveFixedRateFromForm()">Use this as a fixed rate for '+f.currency+' from now on</span>':''}</div>
+      `}
     `}
 
     <label>Paid by</label>
@@ -1065,7 +1138,7 @@ function renderEntryRow(e){
       </div>
       <div style="text-align:right;">
         <div class="entry-amount">${money(e.amount)}</div>
-        ${(isSpend && e.currency && e.currency!=='GBP') ? `<div class="hint" style="margin:2px 0 0;">${CURRENCY_SYMBOLS[e.currency]}${e.foreignAmount.toFixed(2)} @ ${e.rate}</div>` : ''}
+        ${(isSpend && e.currency && e.currency!=='GBP') ? `<div class="hint" style="margin:2px 0 0;">${CURRENCY_SYMBOLS[e.currency]}${e.foreignAmount.toFixed(2)} @ ${formatRate(e.rate)}</div>` : ''}
         <div style="margin-top:6px;">
           <span class="link-btn" onclick="editEntry('${e.id}')">Edit</span>
           &nbsp;·&nbsp;
@@ -1174,6 +1247,73 @@ function renderCategoriesTab(project){
   `;
 }
 
+function renderCurrencyTab(project){
+  const currencies = ['USD','EUR','CAD'];
+  return `
+    <div class="screen-title" style="font-size:20px;">Currency rates</div>
+    <div class="screen-sub">Set a fixed rate if you've pre-bought a currency at one rate (e.g. a Revolut/Wise top-up) — this is then used for every entry in that currency instead of looking up that day's rate. Leave it unset if you're paying by card at the daily rate instead.</div>
+    ${currencies.map(cur=>{
+      const fixed = getFixedRate(project, cur);
+      const count = state.entries.filter(e=>e.type==='spend' && e.currency===cur).length;
+      const isEditing = state.editingRateCurrency===cur;
+      return `
+      <div class="card">
+        <div class="row-between" style="margin-bottom:${isEditing?'10px':'0'};">
+          <h3 style="font-size:16px;">${CURRENCY_SYMBOLS[cur]} ${cur}</h3>
+          ${count>0?`<span class="hint" style="margin:0;">${count} ${count===1?'entry':'entries'} logged</span>`:''}
+        </div>
+        ${isEditing ? `
+          <div class="field-row" style="margin-top:10px;">
+            <input type="number" id="rate-edit-${cur}" step="0.0001" min="0" placeholder="e.g. 0.5316" value="${esc(state.editRateValue)}">
+          </div>
+          ${state.errors.fixedRate?`<div class="error-box">${state.errors.fixedRate}</div>`:''}
+          <div style="display:flex; gap:10px;">
+            <button class="btn btn-secondary" style="flex:1;" onclick="cancelEditRate()">Cancel</button>
+            <button class="btn btn-primary" style="flex:1;" onclick="submitEditRate('${cur}')">Save</button>
+          </div>
+        ` : `
+          <div class="row-between" style="margin-top:8px;">
+            <span class="mono">${fixed ? '1'+cur+' = £'+Number(fixed).toFixed(4) : "Not set — looks up the rate for each entry's date"}</span>
+            <span class="link-btn" onclick="startEditRate('${cur}', ${fixed?`'${fixed}'`:`''`})">${fixed?'Change':'Set'}</span>
+          </div>
+          ${fixed ? `
+            <div style="margin-top:10px; display:flex; gap:16px;">
+              <span class="link-btn" style="color:var(--owe);" onclick="clearFixedRate('${cur}')">Clear fixed rate</span>
+              ${count>0?`<span class="link-btn" onclick="askBulkReapply('${cur}')">Re-apply to ${count} existing ${count===1?'entry':'entries'}</span>`:''}
+            </div>
+          ` : ''}
+        `}
+      </div>
+      `;
+    }).join('')}
+  `;
+}
+
+function renderBulkReapplyConfirm(project){
+  if(!state.confirmBulkRate) return '';
+  const cur = state.confirmBulkRate;
+  const rate = getFixedRate(project, cur);
+  const fromDate = state.bulkReapplyFromDate;
+  const matching = state.entries.filter(e=>e.type==='spend' && e.currency===cur && (!fromDate || e.date>=fromDate));
+  const total = state.entries.filter(e=>e.type==='spend' && e.currency===cur).length;
+  return `
+  <div class="modal-backdrop" onclick="if(event.target===this) cancelBulkReapply()">
+    <div class="modal">
+      <div class="modal-handle"></div>
+      <h3 style="margin-bottom:10px;">Re-apply ${cur} rate?</h3>
+      <p class="hint" style="margin-bottom:14px;">Recalculates the £ amount for matching ${cur} entries using 1${cur} = £${Number(rate).toFixed(4)}, based on the original foreign-currency amount you logged. Category splits are scaled proportionally. This can't be undone.</p>
+      <label>Only entries on or after (leave blank for all ${total})</label>
+      <input type="date" id="bulk-reapply-from-date" value="${esc(fromDate)}">
+      <div class="hint">If you've topped up at a different rate partway through, set this to the date of the new top-up — that way, earlier entries already priced at the old rate are left alone.</div>
+      <p class="hint" style="margin:0 0 16px;"><strong>${matching.length}</strong> of ${total} ${cur} ${total===1?'entry matches':'entries match'}.</p>
+      <div style="display:flex; gap:10px;">
+        <button class="btn btn-secondary" style="flex:1;" onclick="cancelBulkReapply()">Cancel</button>
+        <button class="btn btn-primary" style="flex:1;" onclick="confirmBulkReapply()">Re-apply to ${matching.length}</button>
+      </div>
+    </div>
+  </div>`;
+}
+
 function renderExportTab(project){
   return `
     <div class="screen-title" style="font-size:20px;">Export</div>
@@ -1213,8 +1353,22 @@ function attachDynamicHandlers(){
   const editCatInput = document.getElementById('edit-cat-input');
   if(editCatInput) editCatInput.oninput = (e)=>{ state.editCategoryValue = e.target.value; };
 
+  document.querySelectorAll('[id^="rate-edit-"]').forEach(el=>{
+    el.oninput = (e)=>{ state.editRateValue = e.target.value; };
+  });
+
+  const bulkFromDate = document.getElementById('bulk-reapply-from-date');
+  if(bulkFromDate) bulkFromDate.onchange = (e)=>{ state.bulkReapplyFromDate = e.target.value; render(); };
+
   const dateInput = document.getElementById('f-date');
-  if(dateInput) dateInput.onchange = (e)=>{ state.form.date = e.target.value; if(state.form.currency!=='GBP'){ state.form.rate=''; fetchRate(); } };
+  if(dateInput) dateInput.onchange = (e)=>{
+    state.form.date = e.target.value;
+    if(state.form.currency!=='GBP'){
+      const fixed = getFixedRate(currentProject(), state.form.currency);
+      if(fixed){ state.form.rate = String(fixed); render(); }
+      else { state.form.rate=''; fetchRate(); }
+    }
+  };
   const currencySel = document.getElementById('f-currency');
   if(currencySel) currencySel.onchange = (e)=>{ setCurrency(e.target.value); };
   const amountInput = document.getElementById('f-amount');
@@ -1277,6 +1431,14 @@ window.moveCategory = moveCategory;
 window.startEditCategory = startEditCategory;
 window.cancelEditCategory = cancelEditCategory;
 window.submitEditCategory = submitEditCategory;
+window.startEditRate = startEditRate;
+window.cancelEditRate = cancelEditRate;
+window.submitEditRate = submitEditRate;
+window.clearFixedRate = clearFixedRate;
+window.askBulkReapply = askBulkReapply;
+window.cancelBulkReapply = cancelBulkReapply;
+window.confirmBulkReapply = confirmBulkReapply;
+window.saveFixedRateFromForm = saveFixedRateFromForm;
 
 render();
 </script>
